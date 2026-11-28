@@ -6,6 +6,7 @@ import logging
 import threading
 from collections import deque
 from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from concurrent.futures import Future, ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
@@ -27,6 +28,47 @@ from ltx_pipelines.utils.media_io.color_config import HDRColorSpace, decode_hdr_
 from ltx_pipelines.utils.media_io.exr import save_exr_tensor
 
 logger = logging.getLogger(__name__)
+
+# Sol-H3-Spark: converted chunks go to the CPU through a ring of reused pinned buffers instead of a fresh pageable
+# tensor per chunk (.to("cpu") page-faulted every new destination, on the critical path between VAE decode and
+# libx264). Same bytes. Ring of 4: with the 1-slot queue of _encode_chunks_threaded at most three chunks of one encode
+# are alive (encoding, queued, being produced), so a buffer is reused only after the encoder thread has released it.
+# Each encode leases a ring of its own for its whole duration (encoder thread joined), so concurrent encodes never
+# share buffers; rings are pooled per process, so consecutive encodes reuse one, grown when a larger chunk arrives.
+_HOST_RING = 4
+
+
+class _HostRing:
+    def __init__(self) -> None:
+        self.buffers: list[torch.Tensor] = []
+        self.next = 0
+
+    def host(self, chunk: torch.Tensor) -> np.ndarray:
+        if chunk.device.type != "cuda":
+            return chunk.to("cpu").numpy()
+        nbytes = chunk.numel() * chunk.element_size()
+        if not self.buffers or self.buffers[0].numel() < nbytes:
+            self.buffers = [torch.empty(nbytes, dtype=torch.uint8, pin_memory=True) for _ in range(_HOST_RING)]
+        buffer = self.buffers[self.next % _HOST_RING]
+        self.next += 1
+        host = buffer[:nbytes].view(chunk.dtype).view(chunk.shape)
+        host.copy_(chunk)
+        return host.numpy()
+
+
+_host_rings: list[_HostRing] = []
+_host_rings_lock = threading.Lock()
+
+
+@contextmanager
+def _leased_host_ring() -> Iterator[_HostRing]:
+    with _host_rings_lock:
+        ring = _host_rings.pop() if _host_rings else _HostRing()
+    try:
+        yield ring
+    finally:
+        with _host_rings_lock:
+            _host_rings.append(ring)
 
 
 def _encode_hdr_video_outputs(
@@ -205,18 +247,21 @@ def encode_video(
 
         av_format = frame_converter.pixel_format.av_format
 
-        def cpu_chunks() -> Generator[np.ndarray, None, None]:
-            yield first_chunk.to("cpu").numpy()
-            for chunk in video:
-                yield convert(chunk).to("cpu").numpy()
+        with _leased_host_ring() as ring:
 
-        _encode_chunks_threaded(
-            container=container,
-            stream=stream,
-            av_format=av_format,
-            chunks=cpu_chunks(),
-            progress_total=video_chunks_number,
-        )
+            def cpu_chunks() -> Generator[np.ndarray, None, None]:
+                yield ring.host(first_chunk)
+                for chunk in video:
+                    yield ring.host(convert(chunk))
+
+            # returns after the encoder thread has been joined: the ring is free again when the lease ends
+            _encode_chunks_threaded(
+                container=container,
+                stream=stream,
+                av_format=av_format,
+                chunks=cpu_chunks(),
+                progress_total=video_chunks_number,
+            )
 
         if audio is not None:
             _write_audio(container, audio_stream, audio)
