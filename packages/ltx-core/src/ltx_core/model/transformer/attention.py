@@ -475,6 +475,11 @@ class AttentionOps:
     gated_attention_function: GatedAttentionCallable = field(default_factory=PytorchGatedAttention)
 
 
+# Self-attention through the head-group pipeline over a transport makes v inside the pipeline, in this many chunks of
+# head groups (see Attention.forward and PipelinedAll2AllAttention.produced, which declines where it does not apply).
+_PRODUCED_V_CHUNKS = 2
+
+
 class Attention(torch.nn.Module):
     def __init__(
         self,
@@ -556,7 +561,21 @@ class Attention(torch.nn.Module):
         context = x if context is None else context
         use_attention = not all_perturbed
 
-        v = self.to_v(context)
+        if (use_attention and mask is None and perturbation_mask is None
+                and context is x and hasattr(self.attention_function, "produced")):
+            # q and k first; the pipeline makes v per chunk of head groups, so the first
+            # group's exchange starts before the whole v projection exists (same values, see produced()).
+            q = self.to_q(x)
+            k = self.to_k(context)
+            q, k = self.preattention_function(q, k, self, mask, pe, k_pe)
+            out = self.attention_function.produced(q, k, context, self, self.heads, _PRODUCED_V_CHUNKS)
+            if out is None:
+                out = self.attention_function(q, k, self._v_unpermuted(context), self.heads)
+            if self.to_gate_logits is not None:
+                out = self.gated_attention_function(x, out, self)
+            return self.to_out(out)
+
+        v = self._v_unpermuted(context)
 
         if not use_attention:
             out = v
@@ -577,3 +596,9 @@ class Attention(torch.nn.Module):
             out = self.gated_attention_function(x, out, self)
 
         return self.to_out(out)
+
+    def _v_unpermuted(self, context: torch.Tensor) -> torch.Tensor:
+        """to_v(context) in the original column order, also after produced() permuted the weight rows in place."""
+        inverse = getattr(self, "_v_inverse", None)
+        v = self.to_v(context)
+        return v if inverse is None else v.index_select(-1, inverse)

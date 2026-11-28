@@ -246,6 +246,61 @@ class PipelinedAll2AllAttention(AttentionCallable):
         return self._reference(q, k, v, heads)
 
     @torch.compiler.disable
+    def produced(self, q: torch.Tensor, k: torch.Tensor, x: torch.Tensor, attn: torch.nn.Module, heads: int,
+                 chunks: int) -> torch.Tensor | None:
+        """The pipelined self-attention with v made inside the pipeline, ``chunks`` v
+        projections each covering consecutive head groups (to_v rows permuted once into head-group order), so
+        group 0 is packed and posted before the rest of v exists. Each v element is the same cuBLASLt BF16 GEMM
+        (bias epilogue) on the same row; q and k are the caller's. None where _pipelined would not run or has no
+        transport (an NCCL pipeline takes packed inputs only)."""
+        groups, world = self.manager.pipeline_groups, self.manager.world_size
+        if (self.manager.pipeline_group is None or self.manager.pipeline_transport_factory is None
+                or heads % (world * groups) or q.shape[0] != 1
+                or k.shape != q.shape or self._checks > 0 or chunks <= 0 or groups % min(chunks, groups)):
+            return None
+        from ulysses_head_pipeline.pipeline import Produced  # noqa: PLC0415 -- optional, only when pipelined
+
+        manager = self.manager
+        if manager.pipeline is None:
+            from ulysses_head_pipeline import HeadGroupPipeline  # noqa: PLC0415 -- optional, only when pipelined
+
+            manager.pipeline = HeadGroupPipeline(
+                manager.pipeline_group, groups, manager.pipeline_transport_factory, priority=-1, name="v4 transport"
+            )
+        _, t, hidden = q.shape
+        head_dim = hidden // heads
+        local = heads // world
+        width = local // groups  # heads per group per rank
+        chunks = min(chunks, groups)
+        per = groups // chunks
+        _group_v_rows(attn, world, groups, width, head_dim)
+        qv = q.view(t, world, local, head_dim)
+        kv = k.view(t, world, local, head_dim)
+        made: dict[int, torch.Tensor] = {}
+        rows = per * world * width * head_dim
+
+        def produce(group: int) -> list[torch.Tensor]:
+            chunk = group // per
+            if chunk not in made:
+                first = chunk * rows
+                weight, bias = attn.to_v.weight, attn.to_v.bias
+                if hasattr(weight, "to_local"):
+                    weight, bias = weight.to_local(), bias.to_local()
+                v = torch.nn.functional.linear(x, weight[first:first + rows], bias[first:first + rows])
+                made[chunk] = v.view(t, per, world, width, head_dim)
+            sl = slice(group * width, (group + 1) * width)
+            return [qv[:, :, sl], kv[:, :, sl], made[chunk][:, group - chunk * per]]  # each [t, world, width, d]
+
+        def attention(xg: torch.Tensor, group: int) -> torch.Tensor:
+            tokens, hg = xg.shape[1], xg.shape[2]
+            q_g, k_g, v_g = (y.view(1, tokens, hg * head_dim) for y in xg)
+            parts = {"part": group, "parts": groups} if self.original_attention_accepts_parts else {}
+            return self.original_attention(q=q_g, k=k_g, v=v_g, heads=hg, **parts).reshape(tokens, hg, head_dim)
+
+        inputs = Produced(produce, 3, torch.Size((t, heads, head_dim)), q.dtype, q.device)
+        return manager.pipeline.run(inputs, attention).view(1, t, hidden)
+
+    @torch.compiler.disable
     def _pipelined(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, heads: int, groups: int) -> torch.Tensor:
         manager = self.manager
         if manager.pipeline is None:
@@ -279,6 +334,77 @@ class PipelinedAll2AllAttention(AttentionCallable):
             if not same:
                 raise RuntimeError("pipelined attention differs from the unpipelined exchange")
         return result
+
+
+def _group_v_rows(attn: torch.nn.Module, world: int, groups: int, width: int, head_dim: int) -> None:
+    """Permute attn.to_v's weight and bias rows in place into head-group order (once): group g holds, for every rank
+    r, heads r*local + g*width .. +width. attn._v_inverse restores the original column order for every other use
+    of to_v (Attention._v_unpermuted)."""
+    key = (world, groups, width, head_dim)
+    if getattr(attn, "_v_group_key", None) is not None:
+        if attn._v_group_key != key:
+            raise RuntimeError(f"to_v rows already grouped as {attn._v_group_key}, asked for {key}")
+        return
+    local = groups * width
+    order = []
+    for group in range(groups):
+        for rank in range(world):
+            first = (rank * local + group * width) * head_dim
+            order.extend(range(first, first + width * head_dim))
+    from torch.distributed.tensor import DTensor  # noqa: PLC0415
+
+    weight, bias = attn.to_v.weight, attn.to_v.bias
+    weight = weight.to_local() if isinstance(weight, DTensor) else weight
+    bias = bias.to_local() if isinstance(bias, DTensor) else bias
+    index = torch.tensor(order, dtype=torch.long, device=weight.device)
+    if weight.shape[0] != len(order) or bias is None or bias.shape[0] != len(order):
+        raise RuntimeError(f"unexpected to_v shape {tuple(weight.shape)} for {key}")
+    with torch.no_grad():
+        weight.data.copy_(weight.data.index_select(0, index))
+        bias.data.copy_(bias.data.index_select(0, index))
+    attn._v_inverse = torch.argsort(index)
+    attn._v_group_key = key
+    _keep_v_checkpoint_order(attn)
+
+
+def _rows(tensor: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    from torch.distributed.tensor import DTensor  # noqa: PLC0415
+
+    with torch.no_grad():
+        if isinstance(tensor, DTensor):
+            local = tensor.to_local()
+            return DTensor.from_local(local.index_select(0, index.to(local.device)), tensor.device_mesh,
+                                      tensor.placements)
+        return tensor.index_select(0, index.to(tensor.device))
+
+
+def _keep_v_checkpoint_order(attn: torch.nn.Module) -> None:
+    """While to_v's rows are in head-group order, its state dict still holds them in checkpoint order; loading a
+    state dict (checkpoint order) ends the grouping, and the next produced() groups the loaded rows again."""
+    import weakref  # noqa: PLC0415
+
+    if getattr(attn, "_v_order_hooks", False):
+        return
+    owner = weakref.ref(attn)
+
+    def save(_module: torch.nn.Module, state_dict: dict, prefix: str, _metadata: object) -> None:
+        grouped = owner()
+        inverse = None if grouped is None else getattr(grouped, "_v_inverse", None)
+        if inverse is None:
+            return
+        for name in ("weight", "bias"):
+            if state_dict.get(prefix + name) is not None:
+                state_dict[prefix + name] = _rows(state_dict[prefix + name], inverse)
+
+    def load(*_args: object) -> None:
+        grouped = owner()
+        if grouped is not None:
+            grouped._v_inverse = None
+            grouped._v_group_key = None
+
+    attn.to_v.register_state_dict_post_hook(save)
+    attn.to_v.register_load_state_dict_pre_hook(load)
+    attn._v_order_hooks = True
 
 
 class MaskedAll2AllAttention(MaskedAttentionCallable):
