@@ -264,9 +264,7 @@ class PipelinedAll2AllAttention(AttentionCallable):
             parts = {"part": group, "parts": groups} if self.original_attention_accepts_parts else {}
             return self.original_attention(q=q_g, k=k_g, v=v_g, heads=hg, **parts).reshape(tokens, hg, head_dim)
 
-        inputs = [x.view(t, heads, head_dim) for x in (q, k, v)]
-        fusion = getattr(self, "pipeline_fusion", None)
-        result = manager.pipeline.run(inputs, attention) if fusion is None else fusion.run(manager.pipeline, inputs)
+        result = manager.pipeline.run([x.view(t, heads, head_dim) for x in (q, k, v)], attention)
         result = result.view(1, t, hidden)  # rank r's heads r*lh + g*hg + j, as gather_heads
         if self._checks > 0:
             self._checks -= 1
