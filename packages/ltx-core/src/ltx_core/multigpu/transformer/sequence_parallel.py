@@ -9,8 +9,7 @@ using sequence parallelism. It:
 """
 from ulysses_head_pipeline import collective_ops as rdma_ops
 
-import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import accumulate
 
 import torch
@@ -29,6 +28,22 @@ from ltx_core.multigpu.transformer.attention import (
     MaskedAudioAll2AllAttention,
     PipelinedAll2AllAttention,
 )
+
+
+@dataclass(frozen=True)
+class StepOptions:
+    """Per-step options of the sequence-parallel wrapper, set by the embedding application (Sol-H3-Spark) on
+    ``OPTIONS`` before the model is built; the defaults are plain LTX-2.
+
+    step_barrier: a process-group barrier before every step's forward. sharded_state: experimental, the caller passes
+    this rank's token shard (no padding, tiling or output gather here). graph_break_probe: diagnosis, self-attention
+    goes through PipelinedAll2AllAttention (its unpipelined fallback outside the compiled graph) even with one group."""
+    step_barrier: bool = True
+    sharded_state: bool = False
+    graph_break_probe: bool = False
+
+
+OPTIONS = StepOptions()
 
 
 def compute_sequence_partition(
@@ -253,12 +268,9 @@ def create_video_self_attention_module_ops(
             if hasattr(block, "attn1"):
                 attn1 = block.attn1
                 if isinstance(attn1, Attention):
-                    # v4: head-group pipelined exchanges when SPARK_CP_PIPELINE_GROUPS > 1 (attention.py); with
-                    # SPARK_CP_GRAPH_BREAK_PROBE=1 its unpipelined fallback, run outside the compiled graph.
-                    pipelined = (
-                        attention_manager.pipeline_groups > 1
-                        or os.environ.get("SPARK_CP_GRAPH_BREAK_PROBE", "0") == "1"
-                    )
+                    # v4: head-group pipelined exchanges when the manager has more than one group (attention.py);
+                    # with graph_break_probe its unpipelined fallback, run outside the compiled graph.
+                    pipelined = attention_manager.pipeline_groups > 1 or OPTIONS.graph_break_probe
                     wrapper = PipelinedAll2AllAttention if pipelined else All2AllAttention
                     attn1.attention_function = wrapper(attention_manager, attn1.attention_function)
                     attn1.masked_attention_function = MaskedAll2AllAttention(
@@ -303,10 +315,11 @@ class SequenceParallelModelWrapper(torch.nn.Module):
         if video is None:
             return self.model(video, audio, perturbations)
 
-        if os.environ.get("SPARK_CP_SHARDED_STATE") == "1":
+        options = OPTIONS
+        if options.sharded_state:
             token_counts = [video.latent.shape[1]] * self.attention_manager.world_size
             self.attention_manager.set_seqlen_all2all(token_counts)
-            if os.environ.get("SPARK_CP_STEP_BARRIER", "1") == "1":
+            if options.step_barrier:
                 with torch.cuda.nvtx.range("Spark/LTX/communication/step_barrier"):
                     torch.distributed.barrier(self.attention_manager.group)
             return self.model(video, audio, perturbations)
@@ -326,7 +339,7 @@ class SequenceParallelModelWrapper(torch.nn.Module):
                 f"({self.attention_manager.max_tokens}). Use a smaller resolution or fewer frames."
             )
         self.attention_manager.set_seqlen_all2all(token_counts)
-        if os.environ.get("SPARK_CP_STEP_BARRIER", "1") == "1":
+        if options.step_barrier:
             with torch.cuda.nvtx.range("Spark/LTX/communication/step_barrier"):
                 torch.distributed.barrier(self.attention_manager.group)
         video, audio = self.model(video_tile, audio, perturbations)

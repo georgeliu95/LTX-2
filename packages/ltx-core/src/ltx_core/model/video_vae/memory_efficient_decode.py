@@ -45,7 +45,7 @@ module op only formats activations and installs the workspace forward.
 from __future__ import annotations
 
 import math
-import os
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -63,6 +63,19 @@ from ltx_core.model.video_vae.sampling import DepthToSpaceUpsample
 
 if TYPE_CHECKING:
     from ltx_core.model.video_vae.video_vae import ConvVideoDecoder
+
+
+@dataclass(frozen=True)
+class DecodeOptions:
+    """Decode options, set by the embedding application (Sol-H3-Spark) on ``OPTIONS``; the defaults are plain LTX-2.
+
+    direct_boundary_copy: save each in-place conv chunk's boundary frame with one copy instead of a clone and a copy.
+    v2_mode: the Spark v2 execution variant; "norm", "norm_qkv" and "combined" run the fused BF16 PixelNorm + SiLU."""
+    direct_boundary_copy: bool = False
+    v2_mode: str = "native"
+
+
+OPTIONS = DecodeOptions()
 
 
 # ---------------------------------------------------------------------------
@@ -246,7 +259,7 @@ def inplace_conv3d_temporal_chunked(workspace: torch.Tensor, conv: nn.Conv3d) ->
         s = workspace[:, :in_channels, t_start:t_end]
         return s.clone() if needs_clone else s
 
-    direct_boundary_copy = os.environ.get("SPARK_CP_VAE_DIRECT_COPY", "0") == "1"
+    direct_boundary_copy = OPTIONS.direct_boundary_copy
 
     # --- First chunk ---
     if num_splits > 1:
@@ -356,7 +369,7 @@ def _spark_norm_silu(
     affine: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Fuse eligible BF16 PixelNorm paths, retaining the original fallback."""
-    enabled = os.environ.get("SPARK_LTX_V2_MODE", "native") in ("norm", "norm_qkv", "combined")
+    enabled = OPTIONS.v2_mode in ("norm", "norm_qkv", "combined")
     if enabled and isinstance(norm, PixelNorm) and x.dtype == torch.bfloat16 and x.is_cuda:
         from runtime.stage2_ops.spark_v2.pixelnorm import pixel_norm_silu_
         pixel_norm_silu_(x, norm.eps, affine)

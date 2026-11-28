@@ -57,3 +57,13 @@ def test_loading_a_state_dict_ends_the_grouping_and_regrouping_works():
     multigpu._group_v_rows(attn, WORLD, GROUPS, HEADS // WORLD // GROUPS, DIM)
     assert not torch.equal(attn.to_v.weight, original["to_v.weight"])
     assert torch.equal(attn.state_dict()["to_v.weight"], original["to_v.weight"])
+
+
+@pytest.mark.parametrize("chunks,factory,expected", [(0, object(), False), (2, None, False), (2, object(), True)])
+def test_produces_v_needs_chunks_and_a_transport(monkeypatch, chunks, factory, expected):
+    # Given: the options and the manager's transport
+    monkeypatch.setattr(multigpu, "OPTIONS", replace(multigpu.OPTIONS, produced_v_chunks=chunks))
+    wrapper = object.__new__(multigpu.PipelinedAll2AllAttention)
+    wrapper.manager = SimpleNamespace(pipeline_transport_factory=factory)
+    # When / Then: the caller enters produced() only where it may run
+    assert wrapper.produces_v is expected

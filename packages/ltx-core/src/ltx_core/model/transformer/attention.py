@@ -475,9 +475,6 @@ class AttentionOps:
     gated_attention_function: GatedAttentionCallable = field(default_factory=PytorchGatedAttention)
 
 
-# Self-attention through the head-group pipeline over a transport makes v inside the pipeline, in this many chunks of
-# head groups (see Attention.forward and PipelinedAll2AllAttention.produced, which declines where it does not apply).
-_PRODUCED_V_CHUNKS = 2
 
 
 class Attention(torch.nn.Module):
@@ -562,13 +559,13 @@ class Attention(torch.nn.Module):
         use_attention = not all_perturbed
 
         if (use_attention and mask is None and perturbation_mask is None
-                and context is x and hasattr(self.attention_function, "produced")):
+                and context is x and getattr(self.attention_function, "produces_v", False)):
             # q and k first; the pipeline makes v per chunk of head groups, so the first
             # group's exchange starts before the whole v projection exists (same values, see produced()).
             q = self.to_q(x)
             k = self.to_k(context)
             q, k = self.preattention_function(q, k, self, mask, pe, k_pe)
-            out = self.attention_function.produced(q, k, context, self, self.heads, _PRODUCED_V_CHUNKS)
+            out = self.attention_function.produced(q, k, context, self, self.heads)
             if out is None:
                 out = self.attention_function(q, k, self._v_unpermuted(context), self.heads)
             if self.to_gate_logits is not None:

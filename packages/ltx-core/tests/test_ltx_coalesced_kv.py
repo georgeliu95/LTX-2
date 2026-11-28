@@ -50,16 +50,23 @@ class Tensor:
 def classes():
     tree = ast.parse(SOURCE.read_text())
     selected = [node for node in tree.body if isinstance(node, ast.ClassDef)
-                and node.name in ("AttentionManager", "_AudioAll2AllRedistribute")]
+                and node.name in ("PipelineOptions", "AttentionManager", "_AudioAll2AllRedistribute")]
     fake_torch = SimpleNamespace(Tensor=Tensor, dtype=np.dtype,
         distributed=SimpleNamespace(ProcessGroup=type("ProcessGroup", (), {})),
         cuda=SimpleNamespace(current_device=lambda: 0,
             get_device_properties=lambda device: SimpleNamespace(multi_processor_count=48)),
         stack=lambda tensors, dim: Tensor(np.stack([x.data for x in tensors], axis=dim)))
     namespace = {"torch": fake_torch, "dist": SimpleNamespace(get_rank=lambda group: 0,
-        get_world_size=lambda group: 4), "os": __import__("os"), "_DEFAULT_ALL2ALL_TIMEOUT_SECONDS": 10.}
+        get_world_size=lambda group: 4), "os": __import__("os"), "_DEFAULT_ALL2ALL_TIMEOUT_SECONDS": 10.,
+        "dataclass": __import__("dataclasses").dataclass}
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), "exec"), namespace)
-    return SimpleNamespace(**namespace)
+    namespace["OPTIONS"] = namespace["PipelineOptions"]()
+    return SimpleNamespace(**namespace, globals=namespace)
+
+
+def configure(classes, monkeypatch, **options):
+    """What the embedding application does before building a manager: set the module's OPTIONS."""
+    monkeypatch.setitem(classes.globals, "OPTIONS", classes.PipelineOptions(**options))
 
 
 @pytest.mark.parametrize("batch", [1, 2])
@@ -121,27 +128,27 @@ def test_incompatible_configuration_fails_at_manager_construction(classes, monke
     kernels = ModuleType("ltx_kernels")
     kernels.All2All = lambda **kwargs: SimpleNamespace(send_recv_heads_packed=lambda x: x)
     monkeypatch.setitem(__import__("sys").modules, "ltx_kernels", kernels)
-    monkeypatch.setenv("SPARK_CP_COALESCE_AUDIO_KV", "1")
-    monkeypatch.setenv("SPARK_CP_PACK_IN_GRAPH", str(int(packed)))
-    monkeypatch.setenv("SPARK_CP_ASYNC_QKV", str(int(async_qkv)))
-    monkeypatch.setenv("SPARK_CP_PIPELINE_GROUPS", "1")
+    configure(classes, monkeypatch, coalesce_audio_kv=True, pack_in_graph=packed, async_qkv=async_qkv, groups=1)
     # When / Then: no fallback route is silently selected.
     with pytest.raises(ValueError):
         classes.AttentionManager(128, 8, 3, np.dtype("float16"), None)
 
 
 def test_opt_in_is_captured_and_defaults_off(classes, monkeypatch):
-    # Given a valid packed manager and no opt-in; when environment later changes; then its setting stays off.
+    # Given a valid packed manager and no opt-in; when the options later change; then its setting stays off.
     kernels = ModuleType("ltx_kernels")
     kernels.All2All = lambda **kwargs: SimpleNamespace(send_recv_heads_packed=lambda x: x)
     monkeypatch.setitem(__import__("sys").modules, "ltx_kernels", kernels)
-    monkeypatch.delenv("SPARK_CP_COALESCE_AUDIO_KV", raising=False)
-    monkeypatch.setenv("SPARK_CP_PACK_IN_GRAPH", "1")
-    monkeypatch.setenv("SPARK_CP_ASYNC_QKV", "0")
-    monkeypatch.setenv("SPARK_CP_PIPELINE_GROUPS", "1")
+    configure(classes, monkeypatch, pack_in_graph=True, groups=1)
     manager = classes.AttentionManager(128, 8, 3, np.dtype("float16"), None)
-    monkeypatch.setenv("SPARK_CP_COALESCE_AUDIO_KV", "1")
+    configure(classes, monkeypatch, coalesce_audio_kv=True, pack_in_graph=True, groups=1)
     assert not manager.coalesce_audio_kv
+
+
+def test_options_default_to_plain_ltx(classes):
+    options = classes.PipelineOptions()
+    assert (options.groups, options.checks, options.produced_v_chunks) == (1, 0, 0)
+    assert not (options.async_qkv or options.coalesce_audio_kv or options.pack_in_graph or options.graph_break_probe)
 
 
 def test_mismatched_kv_fails_before_any_exchange(classes):

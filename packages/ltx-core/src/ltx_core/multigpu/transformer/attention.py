@@ -1,5 +1,5 @@
 from ulysses_head_pipeline import collective_ops as rdma_ops
-import os
+from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
@@ -9,7 +9,28 @@ from ltx_core.model.transformer.attention import AttentionCallable, MaskedAttent
 # Mirrors the kernel's DEFAULT_BARRIER_TIMEOUT_SECONDS (configs.cuh), which All2All converts to
 # cycles via the device peak SM clock. Stored so the timeout can be read back to reset after a raise.
 _DEFAULT_ALL2ALL_TIMEOUT_SECONDS = 10.0
-_GRAPH_BREAK_PROBE = os.environ.get("SPARK_CP_GRAPH_BREAK_PROBE", "0") == "1"
+
+
+@dataclass(frozen=True)
+class PipelineOptions:
+    """Ulysses exchange options, set by the embedding application (Sol-H3-Spark) on ``OPTIONS`` before the
+    AttentionManager and its attention wrappers are built; the defaults are plain LTX-2.
+
+    groups: head groups per rank of the pipelined self-attention exchanges (PipelinedAll2AllAttention when > 1).
+    checks: compare the first N pipelined calls with the unpipelined exchange. async_qkv: experimental asynchronous
+    q/k/v exchange. coalesce_audio_kv: one packed exchange for the audio cross-attention K and V (needs
+    pack_in_graph). pack_in_graph: the head pack before each exchange is graph code (NCCLAll2All
+    send_recv_heads_packed). graph_break_probe: diagnosis, the unpipelined fallback run outside the compiled graph."""
+    groups: int = 1
+    checks: int = 0
+    async_qkv: bool = False
+    coalesce_audio_kv: bool = False
+    pack_in_graph: bool = False
+    graph_break_probe: bool = False
+    produced_v_chunks: int = 0  # self-attention v made inside a transport pipeline in this many chunks; 0: off
+
+
+OPTIONS = PipelineOptions()
 
 
 class AttentionManager:
@@ -33,8 +54,9 @@ class AttentionManager:
         hidden_dim = num_heads * head_dim
         num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
         self.copy_out = copy_out_
-        self.async_qkv = os.environ.get("SPARK_CP_ASYNC_QKV", "0") == "1"
-        self.coalesce_audio_kv = os.environ.get("SPARK_CP_COALESCE_AUDIO_KV", "0") == "1"
+        options = OPTIONS
+        self.async_qkv = options.async_qkv
+        self.coalesce_audio_kv = options.coalesce_audio_kv
         if self.coalesce_audio_kv and self.async_qkv:
             raise ValueError("audio K/V coalescing requires synchronous pack_in_graph exchanges")
         buffer_seqlen = (max_tokens + self.world_size - 1) // self.world_size
@@ -67,18 +89,18 @@ class AttentionManager:
         self.group = group
         self._all2all_timeout_seconds = _DEFAULT_ALL2ALL_TIMEOUT_SECONDS
         # v4 head-group pipeline (PipelinedAll2AllAttention, ulysses_head_pipeline): its NCCL exchanges use their own
-        # communicator with a high-priority internal stream (SPARK_CP_PIPELINE_HIGH_PRIORITY), so that a group's NCCL
+        # communicator with a high-priority internal stream, so that a group's NCCL
         # kernel gets SMs while the attention grid runs.
-        # v4 SPARK_CP_PACK_IN_GRAPH: the head pack before each exchange is graph code (NCCLAll2All
-        # send_recv_heads_packed), so Inductor writes it from the producing kernel instead of a separate copy.
+        # v4 pack_in_graph: the head pack before each exchange is graph code (NCCLAll2All send_recv_heads_packed), so
+        # Inductor writes it from the producing kernel instead of a separate copy.
         self.pack_in_graph = (
-            os.environ.get("SPARK_CP_PACK_IN_GRAPH", "0") == "1"
+            options.pack_in_graph
             and self.world_size > 1
             and hasattr(self.all2all_q, "send_recv_heads_packed")
         )
         if self.coalesce_audio_kv and not self.pack_in_graph:
-            raise ValueError("audio K/V coalescing requires SPARK_CP_PACK_IN_GRAPH=1 and a packed transport")
-        self.pipeline_groups = int(os.environ.get("SPARK_CP_PIPELINE_GROUPS", "1"))
+            raise ValueError("audio K/V coalescing requires pack_in_graph and a packed transport")
+        self.pipeline_groups = options.groups
         self.pipeline_group = None
         if self.pipeline_groups > 1 and self.world_size > 1:
             ranks = dist.get_process_group_ranks(group) if group is not None else list(range(self.world_size))
@@ -192,7 +214,7 @@ class All2AllAttention(AttentionCallable):
 
 
 class PipelinedAll2AllAttention(AttentionCallable):
-    """Self-attention SP wrapper with the Ulysses exchanges pipelined over head groups (v4, SPARK_CP_PIPELINE_GROUPS).
+    """Self-attention SP wrapper with the Ulysses exchanges pipelined over head groups (v4, PipelineOptions.groups).
 
     The schedule is ulysses_head_pipeline.HeadGroupPipeline (gitlab-master georgel/ulysses-head-pipeline; imported
     only when enabled): each rank's local heads (heads / world) split into G groups; after one pack of q, k, v, every
@@ -201,7 +223,7 @@ class PipelinedAll2AllAttention(AttentionCallable):
     group's output goes back to its token owners as soon as its attention is done. Separate collectives do not overlap
     on GB10: the attention grid takes every SM before the next NCCL kernel can start (h3-unified-20261027
     bench/bench_overlap.py). The inner attention is called once per group; Sol-Attn routes per (query block, head) and
-    the dense path is per head too, so the result equals the unpipelined one (SPARK_CP_PIPELINE_CHECK=N compares the
+    the dense path is per head too, so the result equals the unpipelined one (PipelineOptions.checks = N compares the
     first N calls in the run). Falls back to the unpipelined exchange for B != 1, cross-attention shapes or head counts
     G does not divide.
     """
@@ -212,7 +234,8 @@ class PipelinedAll2AllAttention(AttentionCallable):
         self.original_attention = original_attention
         # Set by the Stage 2 Sol-Attn adapter when its callable counts one layer per group sequence (part, parts).
         self.original_attention_accepts_parts = False
-        self._checks = int(os.environ.get("SPARK_CP_PIPELINE_CHECK", "0"))
+        self._checks = OPTIONS.checks
+        self._graph_break_probe = OPTIONS.graph_break_probe
 
     def _reference(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, heads: int, **kwargs: bool) -> torch.Tensor:
         t_q, t_k, t_v, local_heads, head_dim = self._sp.redistribute(q, k, v, heads)
@@ -234,26 +257,32 @@ class PipelinedAll2AllAttention(AttentionCallable):
             or k.shape != q.shape
             or v.shape != q.shape
         ):
-            if _GRAPH_BREAK_PROBE and q.shape[0] == 1 and k.shape == q.shape and v.shape == q.shape:
+            if self._graph_break_probe and q.shape[0] == 1 and k.shape == q.shape and v.shape == q.shape:
                 return self._reference_outside_graph(q, k, v, heads)
             return self._reference(q, k, v, heads)
         return self._pipelined(q, k, v, heads, groups)
 
-    # SPARK_CP_GRAPH_BREAK_PROBE=1 (diagnosis): the unpipelined exchange, same values, run outside the compiled graph
+    # graph_break_probe (diagnosis): the unpipelined exchange, same values, run outside the compiled graph
     # exactly where _pipelined is, to tell the graph break's cost from the pipeline's.
     @torch.compiler.disable
     def _reference_outside_graph(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, heads: int) -> torch.Tensor:
         return self._reference(q, k, v, heads)
 
+    @property
+    def produces_v(self) -> bool:
+        """Whether produced() may run: v chunks configured and a transport pipeline. Read by the caller inside its
+        compiled graph, so that the packed route keeps its graph where v is not produced."""
+        return OPTIONS.produced_v_chunks > 0 and self.manager.pipeline_transport_factory is not None
+
     @torch.compiler.disable
-    def produced(self, q: torch.Tensor, k: torch.Tensor, x: torch.Tensor, attn: torch.nn.Module, heads: int,
-                 chunks: int) -> torch.Tensor | None:
-        """The pipelined self-attention with v made inside the pipeline, ``chunks`` v
+    def produced(self, q: torch.Tensor, k: torch.Tensor, x: torch.Tensor, attn: torch.nn.Module,
+                 heads: int) -> torch.Tensor | None:
+        """The pipelined self-attention with v made inside the pipeline, OPTIONS.produced_v_chunks v
         projections each covering consecutive head groups (to_v rows permuted once into head-group order), so
         group 0 is packed and posted before the rest of v exists. Each v element is the same cuBLASLt BF16 GEMM
         (bias epilogue) on the same row; q and k are the caller's. None where _pipelined would not run or has no
         transport (an NCCL pipeline takes packed inputs only)."""
-        groups, world = self.manager.pipeline_groups, self.manager.world_size
+        groups, world, chunks = self.manager.pipeline_groups, self.manager.world_size, OPTIONS.produced_v_chunks
         if (self.manager.pipeline_group is None or self.manager.pipeline_transport_factory is None
                 or heads % (world * groups) or q.shape[0] != 1
                 or k.shape != q.shape or self._checks > 0 or chunks <= 0 or groups % min(chunks, groups)):
